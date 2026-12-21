@@ -1,4 +1,4 @@
-use std::fmt::Display;
+use std::fmt::{self, Display, Formatter};
 
 use crate::rational::Rational;
 
@@ -15,26 +15,35 @@ pub enum Solution {
     Infeasible,
 }
 
+fn write_vector(f: &mut Formatter<'_>, name: &str, values: &[Rational]) -> fmt::Result {
+    write!(f, "{name}: [")?;
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{value}")?;
+    }
+    writeln!(f, "]")
+}
+
 impl Display for Solution {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Solution::Optimal {
+            Self::Optimal {
                 objective,
                 primal,
                 dual,
             } => {
                 writeln!(f, "Optimal solution")?;
-                writeln!(f, "Objective: {}", objective)?;
-                writeln!(f, "Primal: {:?}", primal)?;
-                writeln!(f, "Dual: {:?}", dual)
+                writeln!(f, "Objective: {objective}")?;
+                write_vector(f, "Primal", primal)?;
+                write_vector(f, "Dual", dual)
             }
-
-            Solution::Unbounded { direction } => {
+            Self::Unbounded { direction } => {
                 writeln!(f, "Unbounded")?;
-                writeln!(f, "Direction: {:?}", direction)
+                write_vector(f, "Direction", direction)
             }
-
-            Solution::Infeasible => writeln!(f, "Infeasible"),
+            Self::Infeasible => writeln!(f, "Infeasible"),
         }
     }
 }

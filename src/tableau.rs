@@ -12,6 +12,10 @@ pub struct Tableau {
     pub n: usize,
     pub basis: Vec<Option<usize>>,
     pub variables: Vec<Variable>,
+    // Each row is a combination of the original constraints. The last row
+    // gives the dual at optimality. During Phase I the artificial columns
+    // serve this purpose and this block has zero width.
+    pub(crate) transform: Matrix,
 }
 
 fn make_var(kind: VarKind) -> Variable {
@@ -24,95 +28,52 @@ fn make_var(kind: VarKind) -> Variable {
 
 impl Tableau {
     pub fn from_lp(lp: &LinearProgram) -> Self {
-        let m = lp.m;
-        let n = lp.n;
-
-        let mut matrix = Matrix::new(m + 1, n + 1);
-
+        let (m, n) = (lp.m, lp.n);
+        let mut data = Vec::with_capacity((m + 1) * (n + 1));
         for i in 0..m {
-            for j in 0..n {
-                *matrix.index_mut(i, j) = lp.a.index(i, j).clone();
-            }
-            *matrix.index_mut(i, n) = lp.b[i].clone();
+            data.extend_from_slice(lp.a.row(i));
+            data.push(lp.b[i].clone());
         }
-
-        for j in 0..n {
-            *matrix.index_mut(m, j) = lp.c[j].clone();
-        }
-
-        let variables = (0..n).map(|j| make_var(VarKind::Original(j))).collect();
-
-        debug_assert_eq!(matrix.cols, n + 1);
-        debug_assert_eq!(matrix.rows, m + 1);
+        data.extend_from_slice(&lp.c);
+        data.push(Rational::zero());
 
         Self {
-            matrix,
+            matrix: Matrix {
+                rows: m + 1,
+                cols: n + 1,
+                data,
+            },
             basis: vec![None; m],
             m,
             n,
-            variables,
+            variables: (0..n).map(|j| make_var(VarKind::Original(j))).collect(),
+            transform: Matrix::new(m + 1, 0),
         }
     }
 
     pub fn add_artificials(&mut self) -> Vec<usize> {
-        let mut added = vec![];
-        let mut saved_rhs = Vec::with_capacity(self.m);
+        let start = self.variables.len();
+        self.matrix.insert_zero_columns(start, self.m);
         for i in 0..self.m {
-            saved_rhs.push(self.matrix.index(i, self.matrix.cols - 1).clone());
-        }
-        for i in 0..self.m {
-            self.matrix.add_column_zero();
-            let col = self.variables.len();
-            for r in 0..=self.m {
-                *self.matrix.index_mut(r, col) = Rational::zero();
-            }
-            *self.matrix.index_mut(i, col) = Rational::one();
+            *self.matrix.index_mut(i, start + i) = Rational::one();
             self.variables.push(make_var(VarKind::Artificial(i)));
-            added.push(col);
         }
-        let rhs_idx = self.matrix.cols - 1;
-        (0..self.m).for_each(|i| {
-            *self.matrix.index_mut(i, rhs_idx) = saved_rhs[i].clone();
-        });
-        added
+        (start..self.variables.len()).collect()
     }
 
     pub fn strip_artificials(&mut self) {
-        // Find indices of all artificial variables
-        let mut indices: Vec<_> = self
-            .variables
-            .iter()
-            .enumerate()
-            .filter(|(_, v): &(usize, &Variable)| v.is_artificial())
-            .map(|(i, _)| i)
-            .collect();
-
-        indices.sort();
-
-        let mut new_vars = Vec::with_capacity(self.variables.len() - indices.len());
-        let mut old_to_new = vec![None; self.variables.len()];
-        let mut new_idx = 0;
-        for (i, v) in self.variables.iter().enumerate() {
-            if !v.is_artificial() {
-                new_vars.push(v.clone());
-                old_to_new[i] = Some(new_idx);
-                new_idx += 1;
+        if self.variables.len() == self.n {
+            return;
+        }
+        // Artificial columns are appended as an identity block. After pivoting
+        // they contain the row operations needed to recover the original dual.
+        self.transform = self.matrix.take_columns(self.n..self.variables.len());
+        self.variables.truncate(self.n);
+        for basic in &mut self.basis {
+            if basic.is_some_and(|j| j >= self.n) {
+                *basic = None;
             }
         }
-
-        self.matrix.remove_columns(&indices);
-
-        for b in &mut self.basis {
-            if let Some(j) = b {
-                if let Some(new_j) = old_to_new[*j] {
-                    *j = new_j;
-                } else {
-                    // Should never happen, if phase1 guarantees no artificials left
-                    *b = None;
-                }
-            }
-        }
-        self.variables = new_vars;
     }
 
     pub fn rhs(&self, row: usize) -> &Rational {
@@ -120,103 +81,90 @@ impl Tableau {
     }
 
     pub fn objective_value(&self) -> Rational {
-        -self.matrix.index(self.m, self.matrix.cols - 1).clone()
+        self.rhs(self.m).clone()
     }
 
     pub fn reduced_cost(&self, j: usize) -> Rational {
         self.matrix.index(self.m, j).clone()
     }
+
+    // A unit basis or a manually chosen pivot can bypass the auxiliary LP.
+    pub(crate) fn ensure_transform(&mut self) {
+        if self.transform.cols == 0 && self.variables.len() == self.n {
+            self.transform = Matrix::new(self.m + 1, self.m);
+            for i in 0..self.m {
+                *self.transform.index_mut(i, i) = Rational::one();
+            }
+        }
+    }
+
     pub fn pivot(&mut self, row: usize, col: usize) {
-        let pivot = self.matrix.index(row, col).clone();
-        if pivot.is_zero() {
-            panic!("DEBUG: Pivot element is zero! This should not happen.");
-        }
-        self.matrix.scale_row(row, pivot.recip()); // Scale the pivot row
-
-        for r in 0..=self.m {
-            if r == row {
-                continue;
-            }
-
-            let factor = self.matrix.index(r, col).clone();
-            if !factor.is_zero() {
-                self.matrix.add_scaled_row(r, row, &factor);
-            }
-        }
-
+        self.ensure_transform();
+        self.matrix.pivot(row, col, &mut self.transform);
         self.basis[row] = Some(col);
     }
 
+    // Bland's rule chooses the first improving column and breaks ratio ties
+    // by the index of the leaving variable, then by row.
     pub fn entering_variable(&self) -> Option<usize> {
-        let width = self.matrix.cols - 1;
-        (0..width)
-            .filter(|&j| !self.basis.contains(&Some(j)) && self.reduced_cost(j).is_negative())
-            .min()
+        self.matrix.row(self.m)[..self.variables.len()]
+            .iter()
+            .position(Signed::is_negative)
     }
 
     pub fn leaving_row(&self, col: usize) -> Option<usize> {
-        let mut min_ratio: Option<Rational> = None;
-        let mut leaving: Option<usize> = None;
-
-        for i in 0..self.m {
-            let a = self.matrix.index(i, col);
-            if a.is_positive() {
-                let ratio = self.rhs(i).clone() / a;
-
-                match min_ratio {
-                    None => {
-                        min_ratio = Some(ratio.clone());
-                        leaving = Some(i);
-                    }
-                    Some(ref current_min) => {
-                        if ratio < *current_min {
-                            min_ratio = Some(ratio.clone());
-                            leaving = Some(i);
-                        } else if ratio == *current_min
-                            && self.basis[i] < self.basis[leaving.unwrap()]
-                        {
-                            leaving = Some(i);
-                        }
-                    }
+        (0..self.m)
+            .filter_map(|i| {
+                let a = self.matrix.index(i, col);
+                if !a.is_positive() {
+                    return None;
                 }
-            }
-        }
+                let rhs = self.rhs(i);
+                let ratio = if rhs.is_zero() || a.is_one() {
+                    rhs.clone()
+                } else {
+                    rhs / a
+                };
+                Some((ratio, self.basis[i], i))
+            })
+            .min()
+            .map(|(_, _, i)| i)
+    }
 
-        leaving
+    /// Canonicalize the objective (-c, 0) and return the entering column
+    /// if no leaving row exists.
+    pub(crate) fn optimize(&mut self) -> Result<(), usize> {
+        for (row, basic) in self.basis.iter().enumerate() {
+            let col = basic.expect("simplex requires a complete basis");
+            self.matrix.eliminate(self.m, row, col, &mut self.transform);
+        }
+        while let Some(col) = self.entering_variable() {
+            let row = self.leaving_row(col).ok_or(col)?;
+            self.pivot(row, col);
+        }
+        Ok(())
     }
 
     pub fn pretty_print(&self) {
-        use std::fmt::Write;
-        let mut line = String::new();
-        let width = self.matrix.cols;
-        write!(line, "\n   |").unwrap();
-        for (i, var) in self.variables.iter().enumerate() {
-            write!(line, "{:>6}", var.name).unwrap();
-            if i == width - 2 {
-                break;
-            }
+        print!("\n   |");
+        for var in &self.variables {
+            print!("{:>6} |", var.name);
         }
-        write!(line, "{:>6}", "RHS").unwrap();
-        println!("{line}");
-        println!(
-            "---+{}",
-            (0..width).map(|_| "------").collect::<Vec<_>>().join("+")
-        );
+        println!("{:>6} |", "RHS");
+        println!("---+{}", "-------+".repeat(self.matrix.cols));
         for i in 0..self.matrix.rows {
-            if i < self.m {
-                let var = self.basis[i]
-                    .and_then(|j| self.variables.get(j))
-                    .map(|v| v.name.as_str())
-                    .unwrap_or("-");
-                print!("{:>3}|", var);
+            let label = if i == self.m {
+                "Obj"
             } else {
-                print!("Obj|");
-            }
-            for j in 0..width {
-                print!("{:>6} |", self.matrix.index(i, j));
+                self.basis[i]
+                    .map(|j| self.variables[j].name.as_str())
+                    .unwrap_or("-")
+            };
+            print!("{label:>3}|");
+            for value in self.matrix.row(i) {
+                print!("{value:>6} |");
             }
             println!();
         }
-        println!("=======================\n");
     }
 }

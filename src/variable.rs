@@ -11,9 +11,6 @@ pub struct Variable {
 }
 
 impl Variable {
-    // pub fn is_original(&self) -> bool {
-    //     matches!(self.kind, VarKind::Original(_))
-    // }
     pub fn is_artificial(&self) -> bool {
         matches!(self.kind, VarKind::Artificial(_))
     }
